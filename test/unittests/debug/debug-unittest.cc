@@ -341,6 +341,31 @@ TEST_F(DebugTest, DebugInfo) {
   CHECK(!HasBreakInfo(bar));
 }
 
+// DebugInfos are looked up by SharedFunctionInfo::unique_id. Copying a
+// SharedFunctionInfo must not copy the id.
+TEST_F(DebugTest, DebugInfoOfCopiedSharedFunctionInfo) {
+  LocalContext env;
+  v8::HandleScope scope(env.isolate());
+  v8::Local<v8::Function> foo =
+      CompileFunction(&env, "function foo(){}", "foo");
+  i::DirectHandle<i::SharedFunctionInfo> shared(
+      i::Cast<i::JSFunction>(v8::Utils::OpenDirectHandle(*foo))->shared(),
+      i_isolate());
+
+  i::DirectHandle<i::SharedFunctionInfo> clone =
+      i_isolate()->factory()->CloneSharedFunctionInfo(shared);
+  i::DirectHandle<i::SharedFunctionInfo> other =
+      i_isolate()->factory()->CloneSharedFunctionInfo(shared);
+  i_isolate()->debug()->GetOrCreateDebugInfo(shared);
+  CHECK(shared->HasDebugInfo(i_isolate()));
+  CHECK(!clone->HasDebugInfo(i_isolate()));
+
+  other->CopyFrom(*shared, i_isolate());
+  CHECK(!other->HasDebugInfo(i_isolate()));
+  shared->CopyFrom(*clone, i_isolate());
+  CHECK(shared->HasDebugInfo(i_isolate()));
+}
+
 // Test that a break point can be set at an IC store location.
 TEST_F(DebugTest, BreakPointICStore) {
   break_point_hit_count = 0;
@@ -3609,11 +3634,8 @@ TEST_F(DebugTest, ContextData) {
   // Set and check different data values.
   v8::Local<v8::String> data_1 = v8_str(isolate, "1");
   v8::Local<v8::String> data_2 = v8_str(isolate, "2");
-  START_ALLOW_USE_DEPRECATED()
-  // TODO(b/570436596): Migrate to V3.
-  context_1->SetEmbedderDataV2(0, data_1);
-  context_2->SetEmbedderDataV2(0, data_2);
-  END_ALLOW_USE_DEPRECATED()
+  context_1->SetEmbedderDataV3(0, data_1);
+  context_2->SetEmbedderDataV3(0, data_2);
   CHECK(v8::Local<v8::Value>::Cast(context_1->GetEmbedderDataV2(0))
             ->StrictEquals(data_1));
   CHECK(v8::Local<v8::Value>::Cast(context_2->GetEmbedderDataV2(0))
@@ -4335,7 +4357,7 @@ class ArchiveRestoreThread : public v8::internal::SandboxableThread,
       v8::Local<v8::Context> context = v8::Context::New(isolate_);
       v8::Context::Scope context_scope(context);
       auto callback = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
-        v8::Local<v8::Value> value = info.DataV2().As<v8::Value>();
+        v8::Local<v8::Value> value = info.Data().As<v8::Value>();
         CHECK(value->IsExternal());
         auto art = static_cast<ArchiveRestoreThread*>(
             v8::Local<v8::External>::Cast(value)->Value(
@@ -4644,10 +4666,9 @@ TEST_F(DebugTest, BreakLocationIterator) {
   Handle<i::SharedFunctionInfo> shared(function->shared(), i_isolate);
 
   EnableDebugger(isolate);
-  CHECK(i_isolate->debug()->EnsureBreakInfo(shared));
-  i_isolate->debug()->PrepareFunctionForDebugExecution(shared);
-
-  Handle<i::DebugInfo> debug_info(shared->GetDebugInfo(i_isolate), i_isolate);
+  Handle<i::DebugInfo> debug_info;
+  CHECK(i_isolate->debug()->EnsureBreakInfo(shared).ToHandle(&debug_info));
+  i_isolate->debug()->PrepareFunctionForDebugExecution(debug_info);
 
   {
     i::BreakIterator iterator(debug_info);
@@ -4699,7 +4720,7 @@ TEST_F(DebugTest, EnsureBreakInfoFailedSourcePositions) {
   EnableDebugger(isolate);
   // EnsureBreakInfo fails because source position collection fails due to
   // exhausted stack.
-  CHECK(!i_isolate->debug()->EnsureBreakInfo(shared));
+  CHECK(i_isolate->debug()->EnsureBreakInfo(shared).is_null());
   CHECK(!shared->HasBreakInfo(i_isolate));
 
   // Verify SetBreakpoint also fails gracefully when stack is exhausted.
@@ -4712,7 +4733,7 @@ TEST_F(DebugTest, EnsureBreakInfoFailedSourcePositions) {
   i_isolate->stack_guard()->SetStackLimit(original_limit);
 
   // When conditions are right, EnsureBreakInfo can be retried successfully.
-  CHECK(i_isolate->debug()->EnsureBreakInfo(shared));
+  CHECK(!i_isolate->debug()->EnsureBreakInfo(shared).is_null());
   CHECK(shared->HasBreakInfo(i_isolate));
   CHECK(shared->GetBytecodeArray(i_isolate)->HasSourcePositionTable());
 
@@ -4992,6 +5013,59 @@ TEST_F(DebugTest, DebugEvaluateNoSideEffect) {
     if (failed) isolate->clear_exception();
   }
   DisableDebugger(env.isolate());
+}
+
+TEST_F(DebugTest, OsrWithInstrumentedDebugBytecode) {
+  i::v8_flags.allow_natives_syntax.Set(true);
+  LocalContext env;
+  v8::Isolate* isolate = env.isolate();
+  v8::HandleScope scope(isolate);
+  EnableDebugger(isolate);
+
+  CompileRun(
+      "let holder = {x: 0};\n"
+      "function hot(n, mutate) {\n"
+      "  let s = 0;\n"
+      "  if (mutate) holder.x = n;\n"
+      "  for (let i = 0; i < n; i++) {\n"
+      "    if (i === 50) %OptimizeOsr();\n"
+      "    s += i;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "%PrepareFunctionForOptimization(hot);\n"
+      "hot(1, false);\n");
+
+  // Side-effect-free evaluation leaves `hot` in kRequiresRuntimeChecks with an
+  // instrumented DebugBytecodeArray installed even though HasBreakInfo() is
+  // false.
+  v8::MaybeLocal<v8::Value> eval_res = v8::debug::EvaluateGlobal(
+      isolate, v8_str(isolate, "hot(1, false)"),
+      v8::debug::EvaluateGlobalMode::kDisableBreaksAndThrowOnSideEffect);
+  CHECK(!eval_res.IsEmpty());
+
+  i::DirectHandle<i::JSFunction> hot =
+      i::Cast<i::JSFunction>(v8::Utils::OpenDirectHandle(*CompileRun("hot")));
+  std::optional<i::Tagged<i::DebugInfo>> debug_info =
+      hot->shared()->TryGetDebugInfo(i_isolate());
+  CHECK(debug_info.has_value());
+  CHECK(!hot->shared()->HasBreakInfo(i_isolate()));
+  CHECK(debug_info.value()->HasInstrumentedBytecodeArray());
+
+  // Triggering OSR (both concurrently and synchronously) while the frame runs
+  // the instrumented debug bytecode must skip OSR instead of failing the
+  // BytecodeArray check in OnStackReplacement.
+  v8::Local<v8::Value> res = CompileRun("hot(100, false)");
+  CHECK_EQ(4950, res->Int32Value(env.local()).FromJust());
+  {
+    bool prev_concurrent_osr = i::v8_flags.concurrent_osr;
+    i::v8_flags.concurrent_osr.Set(false);
+    v8::Local<v8::Value> sync_res = CompileRun("hot(100, false)");
+    CHECK_EQ(4950, sync_res->Int32Value(env.local()).FromJust());
+    i::v8_flags.concurrent_osr.Set(prev_concurrent_osr);
+  }
+
+  DisableDebugger(isolate);
 }
 
 TEST_F(DebugTest, DebugEvaluateGlobalSharedCrossOrigin) {
@@ -6425,7 +6499,7 @@ void RejectPromiseThroughCppInternal(
     const v8::FunctionCallbackInfo<v8::Value>& info, bool silent) {
   CHECK(i::ValidateCallbackInfo(info));
   auto data = reinterpret_cast<std::pair<v8::Isolate*, LocalContext*>*>(
-      info.DataV2().As<v8::External>()->Value(kDataTag));
+      info.Data().As<v8::External>()->Value(kDataTag));
 
   v8::Local<v8::String> value1 =
       v8::String::NewFromUtf8Literal(data->first, "foo");
@@ -7395,8 +7469,8 @@ class PromiseAllExceptionDelegate : public v8::debug::DebugDelegate {
 static void EmptyPromiseCatchHandler(
     const v8::FunctionCallbackInfo<v8::Value>&) {}
 
-// This is the C++ equivalent of test/debugger/debug/es6/debug-promises/
-// promise-all-uncaught.js.
+// This is the C++ equivalent of
+// test/inspector/debugger/es6/debug-promises/promise-all-uncaught.js.
 TEST_F(DebugTest, PerformPromiseAllUncaughtDebug) {
   LocalContext env;
   v8::Isolate* isolate = env.isolate();
@@ -7439,8 +7513,8 @@ TEST_F(DebugTest, PerformPromiseAllUncaughtDebug) {
   v8::debug::SetDebugDelegate(isolate, nullptr);
 }
 
-// This is the C++ equivalent of test/debugger/debug/es6/debug-promises/
-// promise-all-caught.js.
+// This is the C++ equivalent of
+// test/inspector/debugger/es6/debug-promises/promise-all-caught.js.
 TEST_F(DebugTest, PerformPromiseAllCaughtDebug) {
   LocalContext env;
   v8::Isolate* isolate = env.isolate();
