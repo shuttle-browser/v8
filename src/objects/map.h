@@ -68,7 +68,6 @@ enum InstanceType : uint16_t;
   V(DataHandler)                     \
   V(DescriptorArray)                 \
   V(DoubleStringCache)               \
-  V(EmbedderDataArray)               \
   V(EphemeronHashTable)              \
   V(ExternalString)                  \
   V(FeedbackCell)                    \
@@ -93,7 +92,6 @@ enum InstanceType : uint16_t;
   V(JSWeakCollection)                \
   V(JSWeakRef)                       \
   V(Map)                             \
-  V(MegaDomHandler)                  \
   V(NativeContext)                   \
   V(Oddball)                         \
   V(OnHeapBasicBlockProfilerData)    \

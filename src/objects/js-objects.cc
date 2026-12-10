@@ -406,8 +406,27 @@ Maybe<bool> JSReceiver::CheckPrivateNameStore(LookupIterator* it,
         }
         continue;
       case LookupIterator::WASM_OBJECT:
+#if V8_ENABLE_WEBASSEMBLY
+        if (v8_flags.wasm_custom_descriptors) {
+          if (is_define) {
+            MessageTemplate disallowed_message =
+                it->GetName()->IsPrivateBrand()
+                    ? MessageTemplate::kDefineDisallowedPrivateMethod
+                    : MessageTemplate::kDefineDisallowed;
+            RETURN_FAILURE(isolate,
+                           GetShouldThrow(isolate, Nothing<ShouldThrow>()),
+                           NewTypeError(disallowed_message, it->GetName()));
+          }
+          RETURN_FAILURE(
+              isolate, GetShouldThrow(isolate, Nothing<ShouldThrow>()),
+              NewTypeError(MessageTemplate::kInvalidPrivateMemberWrite,
+                           name_string));
+        }
         RETURN_FAILURE(isolate, kThrowOnError,
                        NewTypeError(MessageTemplate::kWasmObjectsAreOpaque));
+#else
+        UNREACHABLE();
+#endif  // V8_ENABLE_WEBASSEMBLY
       case LookupIterator::DATA:
       case LookupIterator::NOT_FOUND:
         if (is_define) {
@@ -604,6 +623,7 @@ Maybe<bool> JSReceiver::SetOrCopyDataProperties(
   if (!from->HasFastProperties() && target->HasFastProperties()) {
     InstanceType target_instance_type = target->map()->instance_type();
     if (InstanceTypeChecker::IsJSObject(target_instance_type) &&
+        target->map()->is_extensible() &&
         !InstanceTypeChecker::IsJSGlobalProxy(target_instance_type) &&
         // Exclude remote objects (they don't have local properties anyway).
         !(InstanceTypeChecker::IsJSSpecialApiObject(target_instance_type) &&
@@ -929,7 +949,12 @@ Maybe<PropertyAttributes> JSReceiver::GetPropertyAttributes(
       case LookupIterator::JSPROXY:
         return JSProxy::GetPropertyAttributes(it);
       case LookupIterator::WASM_OBJECT:
+#if V8_ENABLE_WEBASSEMBLY
+        if (v8_flags.wasm_custom_descriptors) continue;
         return Just(ABSENT);
+#else
+        UNREACHABLE();
+#endif  // V8_ENABLE_WEBASSEMBLY
       case LookupIterator::INTERCEPTOR: {
         Maybe<PropertyAttributes> result =
             JSObject::GetPropertyAttributesWithInterceptor(it);
@@ -1174,8 +1199,13 @@ Maybe<bool> JSReceiver::DeleteProperty(LookupIterator* it,
       case LookupIterator::STRING_LOOKUP_START_OBJECT:
         UNREACHABLE();
       case LookupIterator::WASM_OBJECT:
+#if V8_ENABLE_WEBASSEMBLY
+        if (v8_flags.wasm_custom_descriptors) return Just(true);
         RETURN_FAILURE(isolate, kThrowOnError,
                        NewTypeError(MessageTemplate::kWasmObjectsAreOpaque));
+#else
+        UNREACHABLE();
+#endif  // V8_ENABLE_WEBASSEMBLY
       case LookupIterator::ACCESS_CHECK:
         if (it->HasAccess()) continue;
         RETURN_ON_EXCEPTION_VALUE(
@@ -1412,10 +1442,16 @@ Maybe<bool> JSReceiver::DefineOwnProperty(Isolate* isolate,
     return JSModuleNamespace::DefineOwnProperty(
         isolate, Cast<JSModuleNamespace>(object), key, desc, should_throw);
   }
+#if V8_ENABLE_WEBASSEMBLY
   if (IsWasmObject(*object)) {
+    if (v8_flags.wasm_custom_descriptors) {
+      RETURN_FAILURE(isolate, GetShouldThrow(isolate, should_throw),
+                     NewTypeError(MessageTemplate::kDefineDisallowed, key));
+    }
     RETURN_FAILURE(isolate, kThrowOnError,
                    NewTypeError(MessageTemplate::kWasmObjectsAreOpaque));
   }
+#endif  // V8_ENABLE_WEBASSEMBLY
 
   // OrdinaryDefineOwnProperty, by virtue of calling
   // DefineOwnPropertyIgnoreAttributes, can handle arguments
@@ -2027,8 +2063,6 @@ Maybe<bool> JSReceiver::AddPrivateField(LookupIterator* it,
   for (;; it->Next()) {
     switch (it->state()) {
       case LookupIterator::WASM_OBJECT:
-        RETURN_FAILURE(isolate, kThrowOnError,
-                       NewTypeError(MessageTemplate::kWasmObjectsAreOpaque));
       case LookupIterator::JSPROXY:
       case LookupIterator::MODULE_NAMESPACE:
       case LookupIterator::DATA:
@@ -2042,7 +2076,7 @@ Maybe<bool> JSReceiver::AddPrivateField(LookupIterator* it,
         if (!it->HasAccess()) {
           RETURN_ON_EXCEPTION_VALUE(
               isolate,
-              it->isolate()->ReportFailedAccessCheck(it->GetHolder<JSObject>()),
+              isolate->ReportFailedAccessCheck(it->GetHolder<JSObject>()),
               Nothing<bool>());
           UNREACHABLE();
         }
@@ -2314,10 +2348,13 @@ Maybe<bool> JSReceiver::PreventExtensions(Isolate* isolate,
   if (IsJSProxy(*object)) {
     return JSProxy::PreventExtensions(Cast<JSProxy>(object), should_throw);
   }
+#if V8_ENABLE_WEBASSEMBLY
   if (IsWasmObject(*object)) {
+    if (v8_flags.wasm_custom_descriptors) return Just(true);
     RETURN_FAILURE(isolate, kThrowOnError,
                    NewTypeError(MessageTemplate::kWasmObjectsAreOpaque));
   }
+#endif  // V8_ENABLE_WEBASSEMBLY
   DCHECK(IsJSObject(*object));
   return JSObject::PreventExtensions(isolate, Cast<JSObject>(object),
                                      should_throw);
@@ -2576,10 +2613,19 @@ Maybe<bool> JSReceiver::SetPrototype(Isolate* isolate,
                                      DirectHandle<Object> value,
                                      bool from_javascript,
                                      ShouldThrow should_throw) {
+#if V8_ENABLE_WEBASSEMBLY
   if (IsWasmObject(*object)) {
+    if (v8_flags.wasm_custom_descriptors) {
+      if (!IsJSReceiver(*value) && !IsNull(*value)) return Just(true);
+      if (object->map()->prototype() == *value) return Just(true);
+      RETURN_FAILURE(
+          isolate, should_throw,
+          NewTypeError(MessageTemplate::kNonExtensibleProto, object));
+    }
     RETURN_FAILURE(isolate, should_throw,
                    NewTypeError(MessageTemplate::kWasmObjectsAreOpaque));
   }
+#endif  // V8_ENABLE_WEBASSEMBLY
 
   if (IsJSProxy(*object)) {
     if (!IsJSReceiver(*value) && !IsNull(*value)) {
@@ -2819,6 +2865,10 @@ int JSObject::GetHeaderSize(InstanceType type) {
       return sizeof(JSIteratorZipHelper);
     case JS_ITERATOR_ZIP_KEYED_HELPER_TYPE:
       return sizeof(JSIteratorZipKeyedHelper);
+    case JS_ITERATOR_CHUNKS_HELPER_TYPE:
+      return sizeof(JSIteratorChunksHelper);
+    case JS_ITERATOR_WINDOWS_HELPER_TYPE:
+      return sizeof(JSIteratorWindowsHelper);
     case JS_MODULE_NAMESPACE_TYPE:
       return JSModuleNamespace::kHeaderSize;
     case JS_DEFERRED_MODULE_NAMESPACE_TYPE:
@@ -3707,16 +3757,22 @@ void JSObject::MigrateToMap(Isolate* isolate, DirectHandle<JSObject> object,
 
     // Slow-to-slow migration is trivial.
     object->set_map(isolate, *new_map, kReleaseStore);
-  } else if (!new_map->is_dictionary_map()) {
-    MigrateFastToFast(isolate, object, new_map);
+  } else {
+    if (new_map->is_dictionary_map()) {
+      MigrateFastToSlow(isolate, object, new_map,
+                        expected_additional_properties);
+    } else {
+      MigrateFastToFast(isolate, object, new_map);
+    }
     if (old_map->is_prototype_map()) {
       DCHECK(!old_map->is_stable());
-      DCHECK(new_map->is_stable());
+      DCHECK_IMPLIES(!new_map->is_dictionary_map(), new_map->is_stable());
       DCHECK(new_map->owns_descriptors());
       DCHECK(old_map->owns_descriptors());
-      // Transfer ownership to the new map. Keep the descriptor pointer of the
-      // old map intact because the concurrent marker might be iterating the
-      // object with the old map.
+      // Mark the old map as an abandoned prototype map (encoded as
+      // !owns_descriptors()), and transfer descriptor ownership if shared with
+      // new_map. Keep the descriptor array of the old map intact because the
+      // concurrent marker might be iterating the object with the old map.
       old_map->set_owns_descriptors(false);
       DCHECK(old_map->is_abandoned_prototype_map());
       // Ensure that no transition was inserted for prototype migrations.
@@ -3725,8 +3781,6 @@ void JSObject::MigrateToMap(Isolate* isolate, DirectHandle<JSObject> object,
       DCHECK(IsUndefined(new_map->GetBackPointer()));
       DCHECK(object->map() != *old_map);
     }
-  } else {
-    MigrateFastToSlow(isolate, object, new_map, expected_additional_properties);
   }
 
   // Careful: Don't allocate here!
@@ -5202,7 +5256,7 @@ static bool PrototypeBenefitsFromNormalization(Tagged<JSObject> object) {
   if (IsJSGlobalProxy(object)) return false;
   // TODO(v8:11248) make bootstrapper create dict mode prototypes, too?
   if (Isolate::Current()->bootstrapper()->IsActive()) return false;
-  if (V8_DICT_PROPERTY_CONST_TRACKING_BOOL) return true;
+  if (V8_DICT_PROTOTYPES_BOOL) return true;
   return !object->map()->is_prototype_map() ||
          !object->map()->should_be_fast_prototype_map();
 }
@@ -5225,13 +5279,14 @@ void JSObject::OptimizeAsPrototype(DirectHandle<JSObject> object,
   if (object->map()->is_prototype_map()) {
     if (enable_setup_mode && PrototypeBenefitsFromNormalization(*object)) {
       // This is the only way PrototypeBenefitsFromNormalization can be true:
-      DCHECK(!object->map()->should_be_fast_prototype_map());
+      DCHECK_IMPLIES(!V8_DICT_PROTOTYPES_BOOL,
+                     !object->map()->should_be_fast_prototype_map());
       // First normalize to ensure all JSFunctions are DATA_CONSTANT.
       constexpr bool kUseCache = true;
       JSObject::NormalizeProperties(isolate, object, KEEP_INOBJECT_PROPERTIES,
                                     0, kUseCache, "NormalizeAsPrototype");
     }
-    if (!V8_DICT_PROPERTY_CONST_TRACKING_BOOL &&
+    if (!V8_DICT_PROTOTYPES_BOOL &&
         object->map()->should_be_fast_prototype_map() &&
         !object->HasFastProperties()) {
       JSObject::MigrateSlowToFast(object, 0, "OptimizeAsPrototype");
@@ -5273,7 +5328,7 @@ void JSObject::OptimizeAsPrototype(DirectHandle<JSObject> object,
     }
     JSObject::MigrateToMap(isolate, object, new_map);
 
-    if (V8_DICT_PROPERTY_CONST_TRACKING_BOOL && !object->HasFastProperties()) {
+    if (V8_DICT_PROTOTYPES_BOOL && !object->HasFastProperties()) {
       ReadOnlyRoots roots(isolate);
       DisallowHeapAllocation no_gc;
 
@@ -5303,8 +5358,8 @@ void JSObject::OptimizeAsPrototype(DirectHandle<JSObject> object,
     }
   }
 #ifdef DEBUG
-  bool should_be_dictionary = V8_DICT_PROPERTY_CONST_TRACKING_BOOL &&
-                              enable_setup_mode && !IsJSGlobalProxy(*object) &&
+  bool should_be_dictionary = V8_DICT_PROTOTYPES_BOOL && enable_setup_mode &&
+                              !IsJSGlobalProxy(*object) &&
                               !isolate->bootstrapper()->IsActive();
   DCHECK_IMPLIES(should_be_dictionary, object->map()->is_dictionary_map());
 #endif
@@ -5469,7 +5524,7 @@ void InvalidateOnePrototypeValidityCellInternal(Tagged<Map> map) {
   // whenever the validity cell would be invalidated. However, the actual value
   // of the validity cell is not used. Therefore, we always trigger the de-opt
   // here, even if the cell was already invalid.
-  if (V8_DICT_PROPERTY_CONST_TRACKING_BOOL && map->is_dictionary_map()) {
+  if (V8_DICT_PROTOTYPES_BOOL && map->is_dictionary_map()) {
     // TODO(11527): pass Isolate as an argument.
     Isolate* isolate = Isolate::Current();
     DependentCode::DeoptimizeDependencyGroups(
